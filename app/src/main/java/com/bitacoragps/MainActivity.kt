@@ -1,4 +1,3 @@
-
 package com.bitacoragps
 
 import android.Manifest
@@ -14,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.graphics.Color
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.text.InputType
 import android.util.Xml
@@ -33,6 +33,8 @@ import org.xmlpull.v1.XmlPullParser
 import java.util.Locale
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.io.File
+import java.io.FileOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.ZipInputStream
@@ -808,6 +810,7 @@ class MainActivity : Activity() {
 
             val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                clipData = android.content.ClipData.newRawUri("Fotografía de Bitácora GPS", uri)
                 addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             if (intent.resolveActivity(packageManager) == null) {
@@ -823,33 +826,92 @@ class MainActivity : Activity() {
     }
 
     private fun abrirGaleriaCombustible() {
-        val selector = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        try {
+            val selector = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(selector, SOLICITUD_GALERIA_COMBUSTIBLE)
+        } catch (e: Exception) {
+            Toast.makeText(this, "No se pudo abrir la galería: ${e.message}", Toast.LENGTH_LONG).show()
+            cargaPendienteId?.let { mostrarOpcionesFoto(it) }
         }
-        startActivityForResult(selector, SOLICITUD_GALERIA_COMBUSTIBLE)
     }
 
+    // Copia cada evidencia al almacenamiento privado de la aplicación.
+    // Así no dependemos de permisos temporales de la galería ni de URI externas.
     private fun guardarFotoEnCarga(uri: Uri) {
         val id = cargaPendienteId ?: return
         val tipo = tipoFotoPendiente ?: return
-        val datos = getSharedPreferences("BitacoraGPS", MODE_PRIVATE)
-        val historial = JSONArray(datos.getString("historial_combustible", "[]") ?: "[]")
-        for (i in 0 until historial.length()) {
-            val registro = historial.getJSONObject(i)
-            if (registro.optString("id") == id) {
-                val fotos = registro.optJSONObject("fotos") ?: JSONObject()
-                fotos.put(tipo, uri.toString())
-                registro.put("fotos", fotos)
-                break
+
+        try {
+            val carpeta = File(filesDir, "fotos_combustible")
+            if (!carpeta.exists() && !carpeta.mkdirs()) {
+                throw Exception("No se pudo crear la carpeta de fotografías")
             }
+
+            val archivo = File(carpeta, "${id}_${tipo}.img")
+            val entrada = contentResolver.openInputStream(uri)
+                ?: throw Exception("No se pudo leer la fotografía seleccionada")
+
+            entrada.use { input ->
+                FileOutputStream(archivo).use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
+            }
+
+            if (!archivo.exists() || archivo.length() == 0L) {
+                archivo.delete()
+                throw Exception("La fotografía llegó vacía. Intenta nuevamente")
+            }
+
+            // Verifica que el archivo realmente contenga una imagen legible.
+            val opciones = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(archivo.absolutePath, opciones)
+            if (opciones.outWidth <= 0 || opciones.outHeight <= 0) {
+                archivo.delete()
+                throw Exception("El archivo seleccionado no contiene una imagen válida")
+            }
+
+            val datos = getSharedPreferences("BitacoraGPS", MODE_PRIVATE)
+            val historial = JSONArray(datos.getString("historial_combustible", "[]") ?: "[]")
+            var encontrada = false
+
+            for (i in 0 until historial.length()) {
+                val registro = historial.getJSONObject(i)
+                if (registro.optString("id") == id) {
+                    val fotos = registro.optJSONObject("fotos") ?: JSONObject()
+                    fotos.put(tipo, archivo.absolutePath)
+                    registro.put("fotos", fotos)
+                    encontrada = true
+                    break
+                }
+            }
+
+            if (!encontrada) {
+                archivo.delete()
+                throw Exception("No se encontró la carga a la que pertenece esta fotografía")
+            }
+
+            datos.edit().putString("historial_combustible", historial.toString()).apply()
+            fotoPendienteUri = null
+            tipoFotoPendiente = null
+
+            Toast.makeText(this, "Fotografía guardada correctamente", Toast.LENGTH_SHORT).show()
+            // Avanza automáticamente a la siguiente evidencia que falte.
+            mostrarOpcionesFoto(id)
+
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "No se pudo guardar la fotografía: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+            val idPendiente = cargaPendienteId
+            if (idPendiente != null) mostrarOpcionesFoto(idPendiente)
         }
-        datos.edit().putString("historial_combustible", historial.toString()).apply()
-        fotoPendienteUri = null
-        tipoFotoPendiente = null
-        // Avanza automáticamente a la siguiente evidencia que falte.
-        mostrarOpcionesFoto(id)
     }
 
     private fun completarFotosPendientes(id: String) {
@@ -904,7 +966,13 @@ class MainActivity : Activity() {
             if (uriTexto.isNotBlank()) {
                 try {
                     val imagen = ImageView(this).apply {
-                        setImageURI(Uri.parse(uriTexto))
+                        val imagenUri = if (uriTexto.startsWith("content://")) {
+                            // Compatibilidad con fotografías guardadas por versiones anteriores.
+                            Uri.parse(uriTexto)
+                        } else {
+                            Uri.fromFile(File(uriTexto))
+                        }
+                        setImageURI(imagenUri)
                         adjustViewBounds = true
                         maxHeight = (240 * resources.displayMetrics.density).toInt()
                         scaleType = ImageView.ScaleType.FIT_CENTER
@@ -968,10 +1036,6 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) {
                 val uri = data?.data
                 if (uri != null) {
-                    try {
-                        val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                        contentResolver.takePersistableUriPermission(uri, flags)
-                    } catch (e: Exception) { }
                     guardarFotoEnCarga(uri)
                 } else {
                     cargaPendienteId?.let { mostrarOpcionesFoto(it) }
